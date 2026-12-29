@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -56,8 +57,19 @@ FONT_SCALES = {
 
 @st.cache_resource
 def get_managers():
-    oltp = DatabaseManager(database=os.getenv("OLTP_DB", "novamart_oltp"))
-    dw = DatabaseManager(database=os.getenv("DW_DB", "novamart_dw"))
+    oltp_name = os.getenv("OLTP_DB", "novamart_oltp")
+    dw_name = os.getenv("DW_DB", "novamart_dw")
+    try:
+        oltp = DatabaseManager(database=oltp_name)
+        dw = DatabaseManager(database=dw_name)
+    except TypeError:
+        oltp = DatabaseManager()
+        dw = DatabaseManager()
+        for attr in ("database", "db_name", "schema"):
+            if hasattr(oltp, attr):
+                setattr(oltp, attr, oltp_name)
+            if hasattr(dw, attr):
+                setattr(dw, attr, dw_name)
     return oltp, dw
 
 
@@ -84,10 +96,10 @@ with st.sidebar:
             st.dataframe(pd.DataFrame(metrics), use_container_width=True, hide_index=True)
 
     st.divider()
-    st.header("🔍 Analytical Filters")
+    st.header("🔍 Analytical & Customer Filters")
     stores_df = query_df(dw_db, "SELECT DISTINCT region FROM dim_store ORDER BY region")
     regions = stores_df["region"].tolist() if not stores_df.empty else []
-    selected_regions = st.multiselect("Regions", options=regions, default=regions)
+    selected_regions = st.multiselect("Store Regions", options=regions, default=regions)
 
     years_df = query_df(
         dw_db,
@@ -98,7 +110,20 @@ with st.sidebar:
 
     cats_df = query_df(dw_db, "SELECT DISTINCT category_name FROM dim_product ORDER BY category_name")
     categories = cats_df["category_name"].tolist() if not cats_df.empty else []
-    selected_categories = st.multiselect("Categories", options=categories, default=categories)
+    selected_categories = st.multiselect("Product Categories", options=categories, default=categories)
+
+    cities_df = query_df(dw_db, "SELECT DISTINCT city FROM dim_customer WHERE city IS NOT NULL ORDER BY city")
+    cities = cities_df["city"].tolist() if not cities_df.empty else []
+    selected_cities = st.multiselect("Customer Cities", options=cities, default=cities)
+
+    tiers_df = query_df(dw_db, "SELECT DISTINCT loyalty_tier FROM dim_customer WHERE loyalty_tier IS NOT NULL ORDER BY loyalty_tier")
+    loyalty_tiers = tiers_df["loyalty_tier"].tolist() if not tiers_df.empty else []
+    selected_tiers = st.multiselect("Loyalty Tiers", options=loyalty_tiers, default=loyalty_tiers)
+
+    customer_search = st.text_input(
+        "Search Customer (ID, Name, or Email)",
+        placeholder="e.g. 12 or Aarav or @gmail.com",
+    ).strip()
 
     chart_metric = st.radio(
         "Bar Chart Metric",
@@ -240,14 +265,41 @@ def style_chart(fig, height: int | None = None, show_legend: bool = True, text_f
     return fig
 
 
-if not selected_regions or not selected_years or not selected_categories:
-    st.warning("Select at least one Region, Year, and Category in the sidebar (or run the ETL pipeline first).")
+if not selected_regions or not selected_years or not selected_categories or not selected_cities or not selected_tiers:
+    st.warning("Select at least one Region, Year, Category, Customer City, and Loyalty Tier in the sidebar (or run the ETL pipeline first).")
     st.stop()
 
 reg_ph = ",".join(["%s"] * len(selected_regions))
 yr_ph = ",".join(["%s"] * len(selected_years))
 cat_ph = ",".join(["%s"] * len(selected_categories))
-filter_params = tuple(selected_regions) + tuple(selected_years) + tuple(selected_categories)
+city_ph = ",".join(["%s"] * len(selected_cities))
+tier_ph = ",".join(["%s"] * len(selected_tiers))
+
+base_where = f"""
+    s.region IN ({reg_ph})
+    AND d.year_num IN ({yr_ph})
+    AND p.category_name IN ({cat_ph})
+    AND c.city IN ({city_ph})
+    AND c.loyalty_tier IN ({tier_ph})
+"""
+filter_params: list = (
+    list(selected_regions)
+    + list(selected_years)
+    + list(selected_categories)
+    + list(selected_cities)
+    + list(selected_tiers)
+)
+
+if customer_search:
+    if customer_search.isdigit():
+        base_where += " AND (c.customer_nk = %s OR c.customer_sk = %s)"
+        filter_params.extend([int(customer_search), int(customer_search)])
+    else:
+        like_term = f"%{customer_search}%"
+        base_where += " AND (LOWER(c.full_name) LIKE LOWER(%s) OR LOWER(c.email) LIKE LOWER(%s) OR LOWER(c.city) LIKE LOWER(%s))"
+        filter_params.extend([like_term, like_term, like_term])
+
+filter_params_tuple = tuple(filter_params)
 
 kpi_sql = f"""
     SELECT
@@ -258,17 +310,21 @@ kpi_sql = f"""
         ROUND(COALESCE(SUM(f.discount_amount), 0), 2) AS discounts,
         ROUND(COALESCE(SUM(f.total_revenue) / NULLIF(COUNT(DISTINCT f.order_id), 0), 0), 2) AS aov,
         COUNT(DISTINCT p.category_name) AS active_categories,
-        COUNT(DISTINCT f.customer_sk) AS active_customers
+        COUNT(DISTINCT c.customer_nk) AS active_customers
     FROM fact_sales f
     JOIN dim_store s ON f.store_sk = s.store_sk
     JOIN dim_date d ON f.date_key = d.date_key
     JOIN dim_product p ON f.product_sk = p.product_sk
-    WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+    JOIN dim_customer c ON f.customer_sk = c.customer_sk
+    WHERE {base_where}
 """
-kpi = query_df(dw_db, kpi_sql, filter_params).iloc[0]
+kpi = query_df(dw_db, kpi_sql, filter_params_tuple).iloc[0]
 gross = float(kpi["gross_revenue"] or 0.0)
 disc = float(kpi["discounts"] or 0.0)
 disc_pct = (disc / gross * 100.0) if gross > 0 else 0.0
+
+if customer_search:
+    st.info(f"Active customer filter: **{customer_search}** ({int(kpi['active_customers'])} matching customer(s), {int(kpi['orders'])} order(s))")
 
 st.markdown(
     f"""
@@ -290,7 +346,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Category, Store & Channel Bars",
     "📈 MoM Revenue Growth",
     "🏆 Top Regional Products",
-    "💎 Customer Tiers",
+    "💎 Customer 360° & Tiers",
     "📅 Weekend vs Weekday",
     "🧪 Data Quality & SCD2 Lab",
 ])
@@ -306,11 +362,12 @@ with tab1:
         JOIN dim_product p ON f.product_sk = p.product_sk
         JOIN dim_store s ON f.store_sk = s.store_sk
         JOIN dim_date d ON f.date_key = d.date_key
-        WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+        JOIN dim_customer c ON f.customer_sk = c.customer_sk
+        WHERE {base_where}
         GROUP BY p.category_name, p.category_group
         ORDER BY revenue DESC
     """
-    cat_df = query_df(dw_db, cat_sql, filter_params)
+    cat_df = query_df(dw_db, cat_sql, filter_params_tuple)
 
     store_sql = f"""
         SELECT
@@ -322,11 +379,12 @@ with tab1:
         JOIN dim_store s ON f.store_sk = s.store_sk
         JOIN dim_date d ON f.date_key = d.date_key
         JOIN dim_product p ON f.product_sk = p.product_sk
-        WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+        JOIN dim_customer c ON f.customer_sk = c.customer_sk
+        WHERE {base_where}
         GROUP BY s.region, s.store_type
         ORDER BY revenue DESC
     """
-    store_df = query_df(dw_db, store_sql, filter_params)
+    store_df = query_df(dw_db, store_sql, filter_params_tuple)
 
     channel_df = query_df(
         oltp_db,
@@ -354,12 +412,13 @@ with tab1:
         JOIN dim_product p ON f.product_sk = p.product_sk
         JOIN dim_store s ON f.store_sk = s.store_sk
         JOIN dim_date d ON f.date_key = d.date_key
-        WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+        JOIN dim_customer c ON f.customer_sk = c.customer_sk
+        WHERE {base_where}
         GROUP BY p.product_name, p.category_name
         ORDER BY revenue DESC
         LIMIT 10
     """
-    top_prod_df = query_df(dw_db, top_prod_sql, filter_params)
+    top_prod_df = query_df(dw_db, top_prod_sql, filter_params_tuple)
 
     col_a, col_b = st.columns(2)
     if not cat_df.empty:
@@ -426,7 +485,8 @@ with tab2:
             JOIN dim_date d ON f.date_key = d.date_key
             JOIN dim_store s ON f.store_sk = s.store_sk
             JOIN dim_product p ON f.product_sk = p.product_sk
-            WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+            JOIN dim_customer c ON f.customer_sk = c.customer_sk
+            WHERE {base_where}
             GROUP BY d.year_num, d.month_num, d.month_name
         )
         SELECT
@@ -440,7 +500,7 @@ with tab2:
         FROM monthly_rev
         ORDER BY year_num, month_num
     """
-    mom_df = query_df(dw_db, mom_sql, filter_params)
+    mom_df = query_df(dw_db, mom_sql, filter_params_tuple)
     if not mom_df.empty:
         for col in ["monthly_revenue", "monthly_units", "prev_month_revenue", "mom_growth_pct"]:
             mom_df[col] = pd.to_numeric(mom_df[col], errors="coerce")
@@ -476,7 +536,8 @@ with tab3:
             JOIN dim_store s ON f.store_sk = s.store_sk
             JOIN dim_product p ON f.product_sk = p.product_sk
             JOIN dim_date d ON f.date_key = d.date_key
-            WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+            JOIN dim_customer c ON f.customer_sk = c.customer_sk
+            WHERE {base_where}
             GROUP BY s.region, p.category_name, p.product_name
         ),
         ranked AS (
@@ -486,7 +547,7 @@ with tab3:
         SELECT region, category_name, product_name, units_sold, revenue, discount_amount, rnk
         FROM ranked WHERE rnk <= %s ORDER BY region, category_name, rnk
     """
-    top_df = query_df(dw_db, top_sql, filter_params + (top_n,))
+    top_df = query_df(dw_db, top_sql, filter_params_tuple + (top_n,))
     if not top_df.empty:
         fig_bar = px.bar(
             top_df, x="category_name", y=chart_metric, color="region", barmode="group",
@@ -498,41 +559,176 @@ with tab3:
         st.dataframe(top_df, use_container_width=True, hide_index=True)
 
 with tab4:
-    col_g, col_s = st.columns(2)
+    col_g, col_s, col_sort = st.columns(3)
     gold_min = col_g.number_input("Gold Tier Threshold (₹)", value=50000, step=1000)
     silver_min = col_s.number_input("Silver Tier Threshold (₹)", value=15000, step=500)
+    sort_by = col_sort.selectbox(
+        "Sort Customers By",
+        options=["lifetime_spend DESC", "total_orders DESC", "total_units DESC", "full_name ASC"],
+        format_func=lambda x: {
+            "lifetime_spend DESC": "Highest Spend",
+            "total_orders DESC": "Most Orders",
+            "total_units DESC": "Most Units",
+            "full_name ASC": "Name (A–Z)",
+        }[x],
+    )
 
-    seg_sql = """
+    cust_where = f"c.is_current = TRUE AND c.city IN ({city_ph}) AND c.loyalty_tier IN ({tier_ph})"
+    cust_params: list = [gold_min, silver_min] + list(selected_cities) + list(selected_tiers)
+    if customer_search:
+        if customer_search.isdigit():
+            cust_where += " AND (c.customer_nk = %s OR c.customer_sk = %s)"
+            cust_params.extend([int(customer_search), int(customer_search)])
+        else:
+            like_term = f"%{customer_search}%"
+            cust_where += " AND (LOWER(c.full_name) LIKE LOWER(%s) OR LOWER(c.email) LIKE LOWER(%s) OR LOWER(c.city) LIKE LOWER(%s))"
+            cust_params.extend([like_term, like_term, like_term])
+
+    seg_sql = f"""
         WITH customer_spend AS (
             SELECT
-                c.customer_sk, c.full_name, c.email, c.city,
+                c.customer_nk,
+                c.customer_sk,
+                c.full_name,
+                c.email,
+                c.city,
+                c.loyalty_tier,
+                COUNT(DISTINCT f.order_id) AS total_orders,
+                COALESCE(SUM(f.quantity_sold), 0) AS total_units,
                 ROUND(COALESCE(SUM(f.total_revenue), 0), 2) AS lifetime_spend
             FROM dim_customer c
-            LEFT JOIN fact_sales f ON c.customer_sk = f.customer_sk
-            WHERE c.is_current = TRUE
-            GROUP BY c.customer_sk, c.full_name, c.email, c.city
+            LEFT JOIN fact_sales f ON c.customer_nk = (
+                SELECT dc2.customer_nk FROM dim_customer dc2 WHERE dc2.customer_sk = f.customer_sk
+            )
+            WHERE {cust_where}
+            GROUP BY c.customer_nk, c.customer_sk, c.full_name, c.email, c.city, c.loyalty_tier
         )
         SELECT
-            customer_sk, full_name, email, city, lifetime_spend,
-            CASE WHEN lifetime_spend >= %s THEN 'Gold' WHEN lifetime_spend >= %s THEN 'Silver' ELSE 'Bronze' END AS spend_tier
-        FROM customer_spend ORDER BY lifetime_spend DESC
+            customer_nk AS customer_id,
+            customer_sk,
+            full_name,
+            email,
+            city,
+            loyalty_tier,
+            total_orders,
+            total_units,
+            lifetime_spend,
+            CASE
+                WHEN lifetime_spend >= %s THEN 'Gold'
+                WHEN lifetime_spend >= %s THEN 'Silver'
+                ELSE 'Bronze'
+            END AS calculated_spend_tier
+        FROM customer_spend
+        ORDER BY {sort_by}
     """
-    seg_df = query_df(dw_db, seg_sql, (gold_min, silver_min))
+    seg_df = query_df(dw_db, seg_sql, tuple(cust_params))
     if not seg_df.empty:
         seg_df["lifetime_spend"] = pd.to_numeric(seg_df["lifetime_spend"], errors="coerce").fillna(0.0)
-        tier_counts = seg_df.groupby("spend_tier", as_index=False).agg(customers=("customer_sk", "count"), total_spend=("lifetime_spend", "sum"))
-        city_spend = seg_df.groupby("city", as_index=False).agg(customers=("customer_sk", "count"), total_spend=("lifetime_spend", "sum")).sort_values("total_spend", ascending=False)
+        tier_counts = seg_df.groupby("calculated_spend_tier", as_index=False).agg(
+            customers=("customer_id", "count"),
+            total_spend=("lifetime_spend", "sum"),
+        )
+        city_spend = (
+            seg_df.groupby("city", as_index=False)
+            .agg(customers=("customer_id", "count"), total_spend=("lifetime_spend", "sum"))
+            .sort_values("total_spend", ascending=False)
+        )
 
         c_left, c_right = st.columns(2)
-        fig_pie = px.pie(tier_counts, names="spend_tier", values="customers", color="spend_tier", color_discrete_map=palette["tier"], hole=0.45, title="Customers by Spend Tier")
+        fig_pie = px.pie(
+            tier_counts,
+            names="calculated_spend_tier",
+            values="customers",
+            color="calculated_spend_tier",
+            color_discrete_map=palette["tier"],
+            hole=0.45,
+            title="Customers by Spend Tier",
+        )
         c_left.plotly_chart(style_chart(fig_pie, text_fmt="", is_pie=True), use_container_width=True)
 
-        fig_tier_bar = px.bar(tier_counts, x="spend_tier", y="total_spend", color="spend_tier", color_discrete_map=palette["tier"], title="Lifetime Spend by Tier")
+        fig_tier_bar = px.bar(
+            tier_counts,
+            x="calculated_spend_tier",
+            y="total_spend",
+            color="calculated_spend_tier",
+            color_discrete_map=palette["tier"],
+            title="Lifetime Spend by Tier",
+        )
         c_right.plotly_chart(style_chart(fig_tier_bar, show_legend=False), use_container_width=True)
 
-        fig_city = px.bar(city_spend, x="city", y="total_spend", color="total_spend", color_continuous_scale=[palette["secondary"], palette["hero"]], hover_data=["customers"], title="Customer Lifetime Spend by City")
+        fig_city = px.bar(
+            city_spend,
+            x="city",
+            y="total_spend",
+            color="total_spend",
+            color_continuous_scale=[palette["secondary"], palette["hero"]],
+            hover_data=["customers"],
+            title="Customer Lifetime Spend by City",
+        )
         st.plotly_chart(style_chart(fig_city, show_legend=False), use_container_width=True)
+
         st.dataframe(seg_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Download Filtered Customers CSV",
+            data=seg_df.to_csv(index=False).encode("utf-8"),
+            file_name="novamart_customers_filtered.csv",
+            mime="text/csv",
+        )
+
+        st.divider()
+        st.subheader("🔎 Customer 360° Drill-Down (Order History & SCD2 Versions)")
+        customer_options = [
+            f"ID {int(r.customer_id)} — {r.full_name} ({r.city}, {r.loyalty_tier})"
+            for r in seg_df.itertuples(index=False)
+        ]
+        selected_label = st.selectbox("Select Customer to Inspect", options=customer_options)
+        selected_cust_nk = int(selected_label.split("—")[0].replace("ID", "").strip())
+
+        d1, d2 = st.columns(2)
+        with d1:
+            st.markdown("**SCD Type 2 Dimension Versions**")
+            scd_hist_df = query_df(
+                dw_db,
+                """
+                SELECT customer_sk, customer_nk, full_name, email, city, loyalty_tier, effective_from, effective_to, is_current
+                FROM dim_customer
+                WHERE customer_nk = %s
+                ORDER BY customer_sk ASC
+                """,
+                (selected_cust_nk,),
+            )
+            st.dataframe(scd_hist_df, use_container_width=True, hide_index=True)
+
+        with d2:
+            st.markdown("**Customer Purchase History (Star Schema)**")
+            cust_orders_df = query_df(
+                dw_db,
+                """
+                SELECT
+                    f.order_id,
+                    d.full_date AS order_date,
+                    p.product_name,
+                    p.category_name,
+                    s.store_name,
+                    s.region,
+                    f.customer_sk AS mapped_customer_sk,
+                    f.quantity_sold,
+                    f.unit_price,
+                    f.discount_amount,
+                    f.total_revenue
+                FROM fact_sales f
+                JOIN dim_customer c ON f.customer_sk = c.customer_sk
+                JOIN dim_date d ON f.date_key = d.date_key
+                JOIN dim_product p ON f.product_sk = p.product_sk
+                JOIN dim_store s ON f.store_sk = s.store_sk
+                WHERE c.customer_nk = %s
+                ORDER BY d.full_date DESC, f.order_id DESC
+                """,
+                (selected_cust_nk,),
+            )
+            st.dataframe(cust_orders_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No customers match the current city, tier, or search filters.")
 
 with tab5:
     wk_sql = f"""
@@ -547,10 +743,11 @@ with tab5:
         JOIN dim_date d ON f.date_key = d.date_key
         JOIN dim_store s ON f.store_sk = s.store_sk
         JOIN dim_product p ON f.product_sk = p.product_sk
-        WHERE s.region IN ({reg_ph}) AND d.year_num IN ({yr_ph}) AND p.category_name IN ({cat_ph})
+        JOIN dim_customer c ON f.customer_sk = c.customer_sk
+        WHERE {base_where}
         GROUP BY d.is_weekend
     """
-    wk_df = query_df(dw_db, wk_sql, filter_params)
+    wk_df = query_df(dw_db, wk_sql, filter_params_tuple)
     if not wk_df.empty:
         for col in ["total_orders", "units_sold", "total_revenue", "discount_amount", "avg_order_value"]:
             wk_df[col] = pd.to_numeric(wk_df[col], errors="coerce").fillna(0)
@@ -570,7 +767,7 @@ with tab6:
     q2.dataframe(query_df(dw_db, "SELECT (SELECT COUNT(*) FROM dim_customer WHERE email = 'unknown@novamart.local') AS imputed_emails_dw, (SELECT COUNT(*) FROM fact_sales WHERE discount_amount < 0) AS neg_discounts_dw, (SELECT COUNT(DISTINCT category_name) FROM dim_product) AS categories_dw"), hide_index=True)
 
     st.subheader("2. Live SCD Type 2 Tester")
-    sample_cust = query_df(oltp_db, "SELECT customer_id, full_name, city, loyalty_tier FROM customers LIMIT 25")
+    sample_cust = query_df(oltp_db, "SELECT customer_id, full_name, city, loyalty_tier FROM customers ORDER BY customer_id LIMIT 50")
     if not sample_cust.empty:
         chosen_id = st.selectbox("Pick OLTP Customer ID to modify", sample_cust["customer_id"].tolist())
         new_city = st.text_input("New City", value="Nashik")
@@ -584,7 +781,23 @@ with tab6:
 
         st.dataframe(query_df(dw_db, "SELECT customer_sk, customer_nk, full_name, city, loyalty_tier, effective_from, effective_to, is_current FROM dim_customer WHERE customer_nk = %s ORDER BY customer_sk", (int(chosen_id),)), use_container_width=True, hide_index=True)
 
-    st.subheader("3. Execution Log (`logs/etl_pipeline.log`)")
+    st.subheader("3. Latest Pipeline Execution Summary & Log (`logs/etl_pipeline.log`)")
     log_path = ROOT_DIR / os.getenv("LOG_FILE", "logs/etl_pipeline.log")
     if log_path.exists():
-        st.code(log_path.read_text(encoding="utf-8")[-4000:], language="text")
+        log_text = log_path.read_text(encoding="utf-8")
+        summary_lines = [line for line in log_text.splitlines() if "PIPELINE_SUMMARY " in line]
+        if summary_lines:
+            try:
+                latest_json = summary_lines[-1].split("PIPELINE_SUMMARY ", 1)[1]
+                summary_data = json.loads(latest_json)
+                s1, s2, s3, s4, s5 = st.columns(5)
+                s1.metric("Overall Status", summary_data.get("overall_status", "N/A"))
+                s2.metric("Duration (s)", summary_data.get("total_duration_sec", 0))
+                s3.metric("Extracted", summary_data.get("total_extracted", 0))
+                s4.metric("Cleaned", summary_data.get("total_cleaned", 0))
+                s5.metric("Loaded", summary_data.get("total_loaded", 0))
+                if summary_data.get("jobs"):
+                    st.dataframe(pd.DataFrame(summary_data["jobs"]), use_container_width=True, hide_index=True)
+            except Exception:
+                pass
+        st.code(log_text[-4000:], language="text")

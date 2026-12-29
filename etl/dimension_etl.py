@@ -1,14 +1,18 @@
 import hashlib
 import pandas as pd
-from etl.base_etl import BaseETL
-from etl.db_manager import TransformationError
 
+from etl.base_etl import BaseETL
+from etl.exceptions import TransformationError
 
 class DateDimensionETL(BaseETL):
     def __init__(self, oltp_db, dw_db, logger, start_date="2024-01-01", end_date="2027-12-31"):
         super().__init__(oltp_db, dw_db, logger)
         self.start_date = start_date
         self.end_date = end_date
+
+    @property
+    def job_name(self) -> str:
+        return "date_dimension_etl"
 
     def extract(self):
         dates = pd.date_range(start=self.start_date, end=self.end_date, freq="D")
@@ -31,7 +35,7 @@ class DateDimensionETL(BaseETL):
                 )
             )
         self.metrics["cleaned"] = len(rows)
-        return rows
+        return rows, 0
 
     def load(self, transformed_data):
         sql = """
@@ -43,8 +47,33 @@ class DateDimensionETL(BaseETL):
             cur.executemany(sql, transformed_data)
             return cur.rowcount
 
+    def load_with_conn(self, conn, transformed_data):
+        if not transformed_data:
+            return 0
+        sql = """
+            INSERT IGNORE INTO dim_date
+            (date_key, full_date, day_of_month, month_num, month_name, quarter_num, year_num, is_weekend)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """
+        cur = conn.cursor()
+        try:
+            cur.executemany(sql, transformed_data)
+            return cur.rowcount
+        finally:
+            cur.close()
+
+    def target_count(self) -> int:
+        with self.dw_db.get_cursor(dictionary=True) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM dim_date")
+            row = cur.fetchone()
+            return int(row["cnt"] if row else 0)
+
 
 class CustomerETL(BaseETL):
+    @property
+    def job_name(self) -> str:
+        return "customer_etl"
+
     @staticmethod
     def _hash_row(name: str, email: str, city: str, tier: str) -> str:
         payload = f"{name}|{email}|{city}|{tier}".encode("utf-8")
@@ -65,7 +94,7 @@ class CustomerETL(BaseETL):
 
     def transform(self, raw_data: pd.DataFrame):
         if raw_data.empty:
-            return []
+            return [], 0
         try:
             df = raw_data.copy()
             df["full_name"] = df["full_name"].fillna("").str.strip().str.title()
@@ -90,44 +119,84 @@ class CustomerETL(BaseETL):
                 for r in df.itertuples(index=False)
             ]
             self.metrics["cleaned"] = len(df)
-            return df.to_dict("records")
+            return df.to_dict("records"), int(dropped)
         except Exception as exc:
             raise TransformationError(f"Customer transformation failed: {exc}") from exc
 
-    def load(self, transformed_data):
+    def _upsert_scd2(self, cur, transformed_data) -> int:
         loaded = 0
-        with self.dw_db.get_cursor(dictionary=True) as cur:
-            cur.execute("SELECT customer_nk, row_hash FROM dim_customer WHERE is_current = TRUE")
-            existing = {r["customer_nk"]: r["row_hash"] for r in cur.fetchall()}
+        cur.execute("SELECT customer_nk, row_hash FROM dim_customer WHERE is_current = TRUE")
+        existing = {r["customer_nk"]: r["row_hash"] for r in cur.fetchall()}
 
-            for row in transformed_data:
-                nk = int(row["customer_id"])
-                new_hash = row["row_hash"]
-                if nk not in existing:
-                    cur.execute(
-                        """
-                        INSERT INTO dim_customer
-                        (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
-                        VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
-                        """,
-                        (nk, row["full_name"], row["email"], row["city"], row["loyalty_tier"], row["signup_date"], new_hash),
-                    )
-                    loaded += 1
-                elif existing[nk] != new_hash:
-                    cur.execute(
-                        "UPDATE dim_customer SET is_current = FALSE, effective_to = CURDATE() WHERE customer_nk = %s AND is_current = TRUE",
-                        (nk,),
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO dim_customer
-                        (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
-                        VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
-                        """,
-                        (nk, row["full_name"], row["email"], row["city"], row["loyalty_tier"], row["signup_date"], new_hash),
-                    )
-                    loaded += 1
+        for row in transformed_data:
+            nk = int(row["customer_id"])
+            new_hash = row["row_hash"]
+            if nk not in existing:
+                cur.execute(
+                    """
+                    INSERT INTO dim_customer
+                    (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
+                    VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
+                    """,
+                    (
+                        nk,
+                        row["full_name"],
+                        row["email"],
+                        row["city"],
+                        row["loyalty_tier"],
+                        row["signup_date"],
+                        new_hash,
+                    ),
+                )
+                loaded += 1
+            elif existing[nk] != new_hash:
+                cur.execute(
+                    """
+                    UPDATE dim_customer
+                    SET is_current = FALSE, effective_to = CURDATE()
+                    WHERE customer_nk = %s AND is_current = TRUE
+                    """,
+                    (nk,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO dim_customer
+                    (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
+                    VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
+                    """,
+                    (
+                        nk,
+                        row["full_name"],
+                        row["email"],
+                        row["city"],
+                        row["loyalty_tier"],
+                        row["signup_date"],
+                        new_hash,
+                    ),
+                )
+                loaded += 1
         return loaded
+
+    def load(self, transformed_data):
+        if not transformed_data:
+            return 0
+        with self.dw_db.get_cursor(dictionary=True) as cur:
+            return self._upsert_scd2(cur, transformed_data)
+
+    def load_with_conn(self, conn, transformed_data):
+        if not transformed_data:
+            return 0
+        cur = conn.cursor(dictionary=True)
+        try:
+            return self._upsert_scd2(cur, transformed_data)
+        finally:
+            cur.close()
+
+    def target_count(self) -> int:
+        with self.dw_db.get_cursor(dictionary=True) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM dim_customer WHERE is_current = TRUE")
+            row = cur.fetchone()
+            return int(row["cnt"] if row else 0)
 
 
 class ProductETL(BaseETL):
@@ -144,6 +213,10 @@ class ProductETL(BaseETL):
         "Books & Stationery": "Media & Office",
     }
 
+    @property
+    def job_name(self) -> str:
+        return "product_etl"
+
     def extract(self):
         with self.oltp_db.get_cursor(dictionary=True) as cur:
             cur.execute(
@@ -159,14 +232,14 @@ class ProductETL(BaseETL):
 
     def transform(self, raw_data: pd.DataFrame):
         if raw_data.empty:
-            return []
+            return [], 0
         df = raw_data.copy()
         df["product_name"] = df["product_name"].fillna("").str.strip().str.title()
         df["category_name"] = df["category_name"].fillna("General").str.strip()
         df["category_group"] = df["category_name"].map(self.GROUP_MAP).fillna("General")
         df["unit_price"] = pd.to_numeric(df["unit_price"], errors="coerce").clip(lower=0.0)
         self.metrics["cleaned"] = len(df)
-        return [
+        rows = [
             (
                 int(r.product_id),
                 r.sku,
@@ -177,8 +250,11 @@ class ProductETL(BaseETL):
             )
             for r in df.itertuples(index=False)
         ]
+        return rows, 0
 
     def load(self, transformed_data):
+        if not transformed_data:
+            return 0
         sql = """
             INSERT INTO dim_product (product_nk, sku, product_name, category_name, category_group, unit_price)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -192,8 +268,37 @@ class ProductETL(BaseETL):
             cur.executemany(sql, transformed_data)
             return cur.rowcount
 
+    def load_with_conn(self, conn, transformed_data):
+        if not transformed_data:
+            return 0
+        sql = """
+            INSERT INTO dim_product (product_nk, sku, product_name, category_name, category_group, unit_price)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                product_name = VALUES(product_name),
+                category_name = VALUES(category_name),
+                category_group = VALUES(category_group),
+                unit_price = VALUES(unit_price)
+        """
+        cur = conn.cursor()
+        try:
+            cur.executemany(sql, transformed_data)
+            return cur.rowcount
+        finally:
+            cur.close()
+
+    def target_count(self) -> int:
+        with self.dw_db.get_cursor(dictionary=True) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM dim_product")
+            row = cur.fetchone()
+            return int(row["cnt"] if row else 0)
+
 
 class StoreETL(BaseETL):
+    @property
+    def job_name(self) -> str:
+        return "store_etl"
+
     def extract(self):
         with self.oltp_db.get_cursor(dictionary=True) as cur:
             cur.execute("SELECT store_id, store_name, city, region, store_type, manager_name FROM stores")
@@ -203,17 +308,20 @@ class StoreETL(BaseETL):
 
     def transform(self, raw_data: pd.DataFrame):
         if raw_data.empty:
-            return []
+            return [], 0
         df = raw_data.copy()
         for col in ["store_name", "city", "region", "store_type", "manager_name"]:
             df[col] = df[col].fillna("").str.strip().str.title()
         self.metrics["cleaned"] = len(df)
-        return [
+        rows = [
             (int(r.store_id), r.store_name, r.city, r.region, r.store_type, r.manager_name)
             for r in df.itertuples(index=False)
         ]
+        return rows, 0
 
     def load(self, transformed_data):
+        if not transformed_data:
+            return 0
         sql = """
             INSERT INTO dim_store (store_nk, store_name, city, region, store_type, manager_name)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -227,3 +335,29 @@ class StoreETL(BaseETL):
         with self.dw_db.get_cursor() as cur:
             cur.executemany(sql, transformed_data)
             return cur.rowcount
+
+    def load_with_conn(self, conn, transformed_data):
+        if not transformed_data:
+            return 0
+        sql = """
+            INSERT INTO dim_store (store_nk, store_name, city, region, store_type, manager_name)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                store_name = VALUES(store_name),
+                city = VALUES(city),
+                region = VALUES(region),
+                store_type = VALUES(store_type),
+                manager_name = VALUES(manager_name)
+        """
+        cur = conn.cursor()
+        try:
+            cur.executemany(sql, transformed_data)
+            return cur.rowcount
+        finally:
+            cur.close()
+
+    def target_count(self) -> int:
+        with self.dw_db.get_cursor(dictionary=True) as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM dim_store")
+            row = cur.fetchone()
+            return int(row["cnt"] if row else 0)

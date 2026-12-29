@@ -1,58 +1,154 @@
+
+from __future__ import annotations
+
 import os
+import re
 from contextlib import contextmanager
-from mysql.connector import Error, pooling
-from dotenv import load_dotenv
+from typing import Iterator
 
-load_dotenv()
+import mysql.connector
+from mysql.connector import Error
 
-
-class DatabaseConnectionError(Exception):
-    """Raised when connecting to or pooling MySQL fails."""
-
-
-class TransformationError(Exception):
-    """Raised when data cleansing or key mapping fails."""
+from etl.exceptions import DatabaseConnectionError
 
 
 class DatabaseManager:
-    def __init__(self, database: str, pool_size: int = 5):
-        self._host = os.getenv("DB_HOST", "127.0.0.1")
-        self._port = int(os.getenv("DB_PORT", "3306"))
-        self._user = os.getenv("DB_USER", "root")
-        self._password = os.getenv("DB_PASSWORD", "")
-        self._database = database
-        self._pool = self._create_pool(pool_size)
+    """
+    Manages MySQL database connections and transactions
+    for NovaMart OLTP and Data Warehouse databases.
+    """
 
-    def _create_pool(self, pool_size: int) -> pooling.MySQLConnectionPool:
+    def __init__(self, database: str):
+        if not database or not re.fullmatch(r"[A-Za-z0-9_]+", database):
+            raise ValueError("Invalid database name")
+
+        self.database = database
+        self.host = os.getenv("DB_HOST", "127.0.0.1")
+        self.port = int(os.getenv("DB_PORT", "3306"))
+        self.user = os.getenv("DB_USER", "root")
+        self.password = os.getenv("DB_PASSWORD", "")
+
+    def get_connection(self):
+        """Create and return a new MySQL connection."""
+
         try:
-            return pooling.MySQLConnectionPool(
-                pool_name=f"pool_{self._database}",
-                pool_size=pool_size,
-                host=self._host,
-                port=self._port,
-                user=self._user,
-                password=self._password,
-                database=self._database,
+            connection = mysql.connector.connect(
+                host=self.host,
+                port=self.port,
+                user=self.user,
+                password=self.password,
+                database=self.database,
+                connection_timeout=10,
                 autocommit=False,
             )
+
+            if not connection.is_connected():
+                raise DatabaseConnectionError(
+                    f"Could not connect to {self.database}",
+                    stage="connection",
+                )
+
+            return connection
+
         except Error as exc:
-            raise DatabaseConnectionError(f"Pool init failed for {self._database}: {exc}") from exc
+            raise DatabaseConnectionError(
+                f"MySQL connection failed for {self.database}: {exc}",
+                stage="connection",
+            ) from exc
 
     @contextmanager
-    def get_cursor(self, dictionary: bool = False):
-        conn = None
+    def get_cursor(self, dictionary: bool = False) -> Iterator:
+        """
+        Open a connection and cursor.
+        Automatically commits successful operations and
+        rolls back failed operations.
+        """
+
+        connection = None
         cursor = None
+
         try:
-            conn = self._pool.get_connection()
-            cursor = conn.cursor(dictionary=dictionary)
+            connection = self.get_connection()
+            cursor = connection.cursor(dictionary=dictionary)
+
             yield cursor
-            conn.commit()
-        except Error as exc:
-            if conn:
-                conn.rollback()
-            raise DatabaseConnectionError(f"DB operation failed on {self._database}: {exc}") from exc
+
+            connection.commit()
+
+        except Exception as exc:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except Error:
+                    pass
+
+            if isinstance(exc, DatabaseConnectionError):
+                raise
+
+            raise DatabaseConnectionError(
+                f"Database operation failed on {self.database}: {exc}",
+                stage="cursor",
+            ) from exc
+
         finally:
-            if cursor:
-                cursor.close()
-            if conn:
-                conn.close()
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Error:
+                    pass
+
+            if connection is not None:
+                try:
+                    connection.close()
+                except Error:
+                    pass
+
+    @contextmanager
+    def transaction(self) -> Iterator:
+        """
+        Provide transaction management.
+        Commit if successful; rollback if any operation fails.
+        """
+
+        connection = None
+
+        try:
+            connection = self.get_connection()
+
+            yield connection
+
+            connection.commit()
+
+        except Exception as exc:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                except Error:
+                    pass
+
+            if isinstance(exc, DatabaseConnectionError):
+                raise
+
+            raise DatabaseConnectionError(
+                f"Transaction failed and rolled back "
+                f"for {self.database}: {exc}",
+                stage="transaction",
+            ) from exc
+
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Error:
+                    pass
+
+    def test_connection(self) -> bool:
+        """Check whether the configured database is accessible."""
+
+        with self.get_cursor(dictionary=True) as cursor:
+            cursor.execute("SELECT DATABASE() AS database_name")
+            result = cursor.fetchone()
+
+            return bool(
+                result and result["database_name"] == self.database
+            )

@@ -13,7 +13,7 @@ CREATE TABLE products (
     category_id INT NOT NULL,
     sku VARCHAR(50) NOT NULL UNIQUE,
     product_name VARCHAR(150) NOT NULL,
-    unit_price DECIMAL(10, 2) NOT NULL CHECK (unit_price >= 0),
+    unit_price DECIMAL(10, 2) NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_products_category FOREIGN KEY (category_id) REFERENCES categories(category_id)
 );
@@ -52,8 +52,8 @@ CREATE TABLE order_items (
     order_item_id INT AUTO_INCREMENT PRIMARY KEY,
     order_id INT NOT NULL,
     product_id INT NOT NULL,
-    quantity INT NOT NULL CHECK (quantity > 0),
-    unit_price DECIMAL(10, 2) NOT NULL CHECK (unit_price >= 0),
+    quantity INT NOT NULL,
+    unit_price DECIMAL(10, 2) NOT NULL,
     discount_amount DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
     CONSTRAINT fk_items_order FOREIGN KEY (order_id) REFERENCES orders(order_id),
     CONSTRAINT fk_items_product FOREIGN KEY (product_id) REFERENCES products(product_id)
