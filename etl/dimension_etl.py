@@ -3,6 +3,7 @@ import pandas as pd
 
 from etl.base_etl import BaseETL
 from etl.exceptions import TransformationError
+from etl.validators import validate_customer_rows
 
 class DateDimensionETL(BaseETL):
     def __init__(self, oltp_db, dw_db, logger, start_date="2024-01-01", end_date="2027-12-31"):
@@ -92,90 +93,120 @@ class CustomerETL(BaseETL):
         self.metrics["extracted"] = len(rows)
         return pd.DataFrame(rows)
 
+ 
     def transform(self, raw_data: pd.DataFrame):
+
         if raw_data.empty:
+            self.metrics["cleaned"] = 0
             return [], 0
+
         try:
-            df = raw_data.copy()
-            df["full_name"] = df["full_name"].fillna("").str.strip().str.title()
-            df["email"] = (
-                df["email"]
-                .fillna("unknown@novamart.local")
-                .str.strip()
-                .str.lower()
-                .replace("", "unknown@novamart.local")
+            # Step 1: DataFrame to dictionary records
+            records = raw_data.to_dict("records")
+
+            # Step 2: Apply validation
+            report = validate_customer_rows(records)
+
+            # Step 3: Log validation results
+            self.logger.info(
+                "[CustomerETL] Validation completed | "
+                "Valid=%d | Rejected=%d | Reasons=%s",
+                len(report.valid_rows),
+                len(report.rejected_rows),
+                report.reasons
             )
-            df["city"] = df["city"].fillna("Unknown").str.strip().str.title()
-            df["loyalty_tier"] = df["loyalty_tier"].fillna("Bronze").str.strip().str.title()
 
-            before_dedup = len(df)
-            df = df.drop_duplicates(subset=["email", "full_name"], keep="first")
-            dropped = before_dedup - len(df)
-            if dropped:
-                self.logger.warning("[CustomerETL] Dropped %d duplicate customer rows", dropped)
+            # Step 4: Convert valid records back to DataFrame
+            df = pd.DataFrame(report.valid_rows)
 
+            if df.empty:
+                self.metrics["cleaned"] = 0
+                return [], len(report.rejected_rows)
+
+            # Step 5: Standardize loyalty tier
+            df["loyalty_tier"] = (
+                df["loyalty_tier"]
+                .fillna("Bronze")
+                .str.strip()
+                .str.title()
+            )
+
+            # Step 6: Generate hash for SCD Type 2
             df["row_hash"] = [
-                self._hash_row(r.full_name, r.email, r.city, r.loyalty_tier)
+                self._hash_row(
+                    r.full_name,
+                    r.email,
+                    r.city,
+                    r.loyalty_tier
+                )
                 for r in df.itertuples(index=False)
             ]
+
             self.metrics["cleaned"] = len(df)
-            return df.to_dict("records"), int(dropped)
+
+            return (
+                df.to_dict("records"),
+                len(report.rejected_rows)
+            )
+
         except Exception as exc:
-            raise TransformationError(f"Customer transformation failed: {exc}") from exc
+            raise TransformationError(
+                f"Customer transformation failed: {exc}"
+            ) from exc
 
     def _upsert_scd2(self, cur, transformed_data) -> int:
-        loaded = 0
-        cur.execute("SELECT customer_nk, row_hash FROM dim_customer WHERE is_current = TRUE")
-        existing = {r["customer_nk"]: r["row_hash"] for r in cur.fetchall()}
+            loaded = 0
+            cur.execute("SELECT customer_nk, row_hash FROM dim_customer WHERE is_current = TRUE")
+            existing = {r["customer_nk"]: r["row_hash"] for r in cur.fetchall()}
 
-        for row in transformed_data:
-            nk = int(row["customer_id"])
-            new_hash = row["row_hash"]
-            if nk not in existing:
-                cur.execute(
-                    """
-                    INSERT INTO dim_customer
-                    (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
-                    VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
-                    """,
-                    (
-                        nk,
-                        row["full_name"],
-                        row["email"],
-                        row["city"],
-                        row["loyalty_tier"],
-                        row["signup_date"],
-                        new_hash,
-                    ),
-                )
-                loaded += 1
-            elif existing[nk] != new_hash:
-                cur.execute(
-                    """
-                    UPDATE dim_customer
-                    SET is_current = FALSE, effective_to = CURDATE()
-                    WHERE customer_nk = %s AND is_current = TRUE
-                    """,
-                    (nk,),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO dim_customer
-                    (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
-                    VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
-                    """,
-                    (
-                        nk,
-                        row["full_name"],
-                        row["email"],
-                        row["city"],
-                        row["loyalty_tier"],
-                        row["signup_date"],
-                        new_hash,
-                    ),
-                )
-                loaded += 1
-        return loaded
+            for row in transformed_data:
+                nk = int(row["customer_id"])
+                new_hash = row["row_hash"]
+                if nk not in existing:
+                    cur.execute(
+                        """
+                        INSERT INTO dim_customer
+                        (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
+                        VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
+                        """,
+                        (
+                            nk,
+                            row["full_name"],
+                            row["email"],
+                            row["city"],
+                            row["loyalty_tier"],
+                            row["signup_date"],
+                            new_hash,
+                        ),
+                    )
+                    loaded += 1
+                elif existing[nk] != new_hash:
+                    cur.execute(
+                        """
+                        UPDATE dim_customer
+                        SET is_current = FALSE, effective_to = CURDATE()
+                        WHERE customer_nk = %s AND is_current = TRUE
+                        """,
+                        (nk,),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO dim_customer
+                        (customer_nk, full_name, email, city, loyalty_tier, signup_date, effective_from, is_current, row_hash)
+                        VALUES (%s, %s, %s, %s, %s, %s, CURDATE(), TRUE, %s)
+                        """,
+                        (
+                            nk,
+                            row["full_name"],
+                            row["email"],
+                            row["city"],
+                            row["loyalty_tier"],
+                            row["signup_date"],
+                            new_hash,
+                        ),
+                    )
+                    loaded += 1
+            return loaded
 
     def load(self, transformed_data):
         if not transformed_data:
